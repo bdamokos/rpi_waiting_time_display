@@ -72,6 +72,10 @@ TOKEN_USAGE_SERVER_TOKEN_FILE=~/.config/token-display/token \
   python tools/token_usage_server.py --host 0.0.0.0 --port 8765
 ```
 
+When the bridge runs in a container, give the container an init process so
+helper processes started by the CLI are reaped after they exit. For Docker
+Compose, set `init: true` on the service; for `docker run`, pass `--init`.
+
 By default the example bridge reports Codex as active when a `.json` or
 `.jsonl` file below `$CODEX_HOME/sessions` (or `~/.codex/sessions`) was modified
 in the last five minutes. Use `--activity-path` (repeatable) for another session

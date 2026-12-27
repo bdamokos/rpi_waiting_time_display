@@ -85,6 +85,24 @@ def test_buses_are_not_fetched_while_another_screen_is_showing(manager):
     manager.bus_manager.bus_service.get_waiting_times.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["weather", "ynab-always", "token-always"])
+def test_other_scheduled_screens_do_not_wait_for_buses(manager, mode):
+    manager.bus_manager.last_update = datetime.now() - timedelta(minutes=5)
+    manager._scheduled_mode = lambda now: mode
+    manager._draw_ynab = lambda now: True
+    manager._draw_token_usage = lambda now, require_active: True
+
+    assert manager._force_display_update()
+
+    manager.bus_manager.bus_service.get_waiting_times.assert_not_called()
+
+
+def test_weather_is_unavailable_before_the_first_fetch(monkeypatch):
+    monkeypatch.setattr(basic, "WeatherService", MagicMock())
+
+    assert not basic.WeatherManager().get_weather_data().available
+
+
 @pytest.fixture
 def failed_weather():
     service = weather_display.WeatherService.__new__(weather_display.WeatherService)

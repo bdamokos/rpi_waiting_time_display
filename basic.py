@@ -121,7 +121,8 @@ class WeatherManager:
                     icon="unknown"
                 )
             ),
-            is_day=True
+            is_day=True,
+            available=False,
         )
         self.last_update = None
         self._lock = threading.Lock()
@@ -1073,9 +1074,16 @@ class DisplayManager:
 
     def _refresh_transit_after_takeover(self):
         """Fetch bus data that aged while another screen owned the display"""
-        if not transit_enabled or self._is_token_mode(
-            self._scheduled_mode(datetime.now())
+        if not transit_enabled:
+            return
+        mode = self._scheduled_mode(datetime.now())
+        if (
+            mode is None
+            or mode == "weather"
+            or self._is_token_mode(mode)
+            or self._is_ynab_mode(mode)
         ):
+            # These screens must not wait for a slow transit service
             return
         with self._prefetch_lock:
             # The flag may still be set from a cycle that never got to render

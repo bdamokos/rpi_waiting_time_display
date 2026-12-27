@@ -250,24 +250,6 @@ class WebSerialServer:
             logger.error(f"Error handling message: {e}")
             self.send_response({'status': 'error', 'message': str(e)})
 
-    def handle_basic_setup(self, data):
-        """Handle basic setup commands"""
-        logger.info("Processing basic setup")
-        # TODO: Implement basic setup
-        return {'status': 'success', 'message': 'Basic setup processed'}
-
-    def handle_transit_setup(self, data):
-        """Handle transit setup commands"""
-        logger.info("Processing transit setup")
-        # TODO: Implement transit setup
-        return {'status': 'success', 'message': 'Transit setup processed'}
-
-    def handle_weather_setup(self, data):
-        """Handle weather setup commands"""
-        logger.info("Processing weather setup")
-        # TODO: Implement weather setup
-        return {'status': 'success', 'message': 'Weather setup processed'}
-
     def send_response(self, response):
         """Send response back through serial"""
         try:

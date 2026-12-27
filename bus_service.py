@@ -681,7 +681,7 @@ class BusService:
             MARGIN = 5
 
             # Draw weather info if available
-            if weather_data:
+            if weather_data and weather_data.available:
                 draw_weather_info(draw, Himage, weather_data, font_paths, epd, MARGIN)
 
             # Draw bus times if available
@@ -992,7 +992,8 @@ def update_display(epd, weather_data: WeatherData = None, bus_data=None, error_m
     if not weather_enabled:
         weather_data = None
         logger.warning("Weather is not enabled, weather data will not be displayed. Do not forget to set OPENWEATHER_API_KEY in .env to enable it.")
-    if weather_enabled and weather_data:
+    weather_width = 0
+    if weather_enabled and weather_data and weather_data.available:
         # Get weather icon and temperature
         icon_name = weather_data.current.condition.icon
         temperature = weather_data.current.temperature

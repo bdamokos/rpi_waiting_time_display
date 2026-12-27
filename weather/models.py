@@ -126,4 +126,5 @@ class WeatherData(BaseModel):
     sunrise: Optional[datetime] = None
     sunset: Optional[datetime] = None
     is_day: bool = True
+    available: bool = True  # False for the placeholder returned when a fetch fails
     attribution: Optional[str] = None  # Required for some providers like Open-Meteo 

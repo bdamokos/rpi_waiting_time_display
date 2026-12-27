@@ -251,7 +251,8 @@ class WeatherService:
                         icon="unknown"
                     )
                 ),
-                is_day=True
+                is_day=True,
+                available=False
             )
 
         try:
@@ -275,7 +276,8 @@ class WeatherService:
                         icon="unknown"
                     )
                 ),
-                is_day=True
+                is_day=True,
+                available=False
             )
 
 if __name__ == "__main__":
@@ -292,6 +294,26 @@ if qr_code_address:
 else:
     QR_SIZE = 0
 ICON_PADDING = 2  # Padding around icons
+
+def _show_weather_image(epd, Himage, set_base_image):
+    """Rotate a finished weather image and send it to the display"""
+    # Rotate the image 90 degrees
+    Himage = Himage.rotate(DISPLAY_SCREEN_ROTATION, expand=True)
+
+    with display_lock:
+        # Display the image
+        buffer = epd.getbuffer(Himage)
+        if hasattr(epd, 'displayPartial'):
+            if set_base_image:
+                logger.debug("Setting base image for weather display mode")
+                epd.init()
+                epd.displayPartBaseImage(buffer)
+            else:
+                logger.debug("Using partial display update for weather info")
+                epd.displayPartial(buffer)
+        else:
+            logger.debug("Using full display update for weather info")
+            epd.display(buffer)
 
 def draw_weather_display(epd, weather_data, last_weather_data=None, set_base_image=False):
     """Draw a weather-focused display when no bus times are available"""
@@ -326,6 +348,18 @@ def draw_weather_display(epd, weather_data, last_weather_data=None, set_base_ima
         logger.error(f"Error loading fonts: {e}")
         font_xl = ImageFont.load_default()
         font_large = font_medium = font_small = font_tiny = font_emoji = font_xl
+
+    if not weather_data.available:
+        # The placeholder's readings are not measurements, so never draw them
+        draw.text((MARGIN, MARGIN), "--°", font=font_xl, fill=BLACK)
+        draw.text((MARGIN, 60), "Weather unavailable", font=font_medium, fill=BLACK)
+        current_time = datetime.now().strftime("%H:%M")
+        time_bbox = draw.textbbox((0, 0), current_time, font=font_tiny)
+        draw.text((Himage.width - time_bbox[2] - MARGIN,
+                   Himage.height - time_bbox[3] - (MARGIN // 2)),
+                  current_time, font=font_tiny, fill=BLACK)
+        _show_weather_image(epd, Himage, set_base_image)
+        return
 
     # Top row: Large temperature and weather icon
     unit_symbol = "°F" if weather_data.current.unit == TemperatureUnit.FAHRENHEIT else "°K" if weather_data.current.unit == TemperatureUnit.KELVIN else "°C"
@@ -363,10 +397,10 @@ def draw_weather_display(epd, weather_data, last_weather_data=None, set_base_ima
     # Pre-calculate sun and moon info for positioning
     # Show either sunrise or sunset based on time of day
     if weather_data.is_day:
-        sun_text = f" {weather_data.sunset.strftime('%H:%M')} "
+        sun_text = f" {weather_data.sunset.strftime('%H:%M') if weather_data.sunset else '--:--'} "
         sun_icon_path = ICONS_DIR / "sun_set.svg"
     else:
-        sun_text = f" {weather_data.sunrise.strftime('%H:%M')} "
+        sun_text = f" {weather_data.sunrise.strftime('%H:%M') if weather_data.sunrise else '--:--'} "
         sun_icon_path = ICONS_DIR / "sun_rise.svg"
 
     moon_phase = get_moon_phase()
@@ -613,20 +647,4 @@ def draw_weather_display(epd, weather_data, last_weather_data=None, set_base_ima
     # border_color = getattr(epd, 'RED', epd.BLACK)  # Fall back to BLACK if RED not available
     # draw.rectangle([(0, 0), (Himage.width-1, Himage.height-1)], outline=border_color)
 
-    # Rotate the image 90 degrees
-    Himage = Himage.rotate(DISPLAY_SCREEN_ROTATION, expand=True)
-
-    with display_lock:
-        # Display the image
-        buffer = epd.getbuffer(Himage)
-        if hasattr(epd, 'displayPartial'):
-            if set_base_image:
-                logger.debug("Setting base image for weather display mode")
-                epd.init()
-                epd.displayPartBaseImage(buffer)
-            else:
-                logger.debug("Using partial display update for weather info")
-                epd.displayPartial(buffer)
-        else:
-            logger.debug("Using full display update for weather info")
-            epd.display(buffer)
+    _show_weather_image(epd, Himage, set_base_image)

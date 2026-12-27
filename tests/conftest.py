@@ -8,6 +8,8 @@ import tempfile
 # Keep imports such as log_config and dotenv away from a developer's real home.
 TEST_HOME = Path(tempfile.mkdtemp(prefix="rpi-waiting-time-display-tests-"))
 os.environ["HOME"] = str(TEST_HOME)
+# Ignore a developer's .env here and in subprocesses started by tests.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 atexit.register(shutil.rmtree, TEST_HOME, ignore_errors=True)
 
 @pytest.fixture

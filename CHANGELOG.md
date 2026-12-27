@@ -12,6 +12,13 @@
 - Allow individual Home Assistant triggers to require continuous activity
   before claiming the display.
 
+**Fixed bugs:**
+
+- Refresh bus data when another screen releases the display, so weather no
+  longer briefly replaces the buses.
+- Show "Weather unavailable" instead of failing when the weather provider is
+  unreachable, and never show placeholder readings as real weather.
+
 ## [v0.3.1](https://github.com/bdamokos/rpi_waiting_time_display/tree/v0.3.1) (2026-07-16)
 
 [Full Changelog](https://github.com/bdamokos/rpi_waiting_time_display/compare/v0.3.0...v0.3.1)

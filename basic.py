@@ -121,7 +121,8 @@ class WeatherManager:
                     icon="unknown"
                 )
             ),
-            is_day=True
+            is_day=True,
+            available=False,
         )
         self.last_update = None
         self._lock = threading.Lock()
@@ -256,6 +257,15 @@ class BusManager:
         except Exception as e:
             logger.error(f"Error updating bus data: {e}")
             logger.debug(traceback.format_exc())
+
+    def is_older_than(self, max_age_seconds):
+        """Whether the last fetch is missing or at least this many seconds old"""
+        with self._lock:
+            return (
+                self.last_update is None
+                or (datetime.now() - self.last_update).total_seconds()
+                >= max_age_seconds
+            )
 
     def get_bus_data(self):
         """Get current bus data"""  
@@ -1062,6 +1072,25 @@ class DisplayManager:
                 logger.debug(traceback.format_exc())
                 time.sleep(self.flight_check_interval)
 
+    def _refresh_transit_after_takeover(self):
+        """Fetch bus data that aged while another screen owned the display"""
+        if not transit_enabled:
+            return
+        mode = self._scheduled_mode(datetime.now())
+        if (
+            mode is None
+            or mode == "weather"
+            or self._is_token_mode(mode)
+            or self._is_ynab_mode(mode)
+        ):
+            # These screens must not wait for a slow transit service
+            return
+        with self._prefetch_lock:
+            # The flag may still be set from a cycle that never got to render
+            self.prefetch_done = False
+            if self.bus_manager.is_older_than(self.display_interval):
+                self.bus_manager.fetch_data()
+
     def _force_display_update(self):
         """Force an immediate display update"""
         logger.info("Forcing initial display update...")
@@ -1072,6 +1101,8 @@ class DisplayManager:
                     self.screen_arbiter.active_owner(),
                 )
                 return False
+            # Network access must stay outside the display lock
+            self._refresh_transit_after_takeover()
             with self._display_lock:
                 if not self.screen_arbiter.can_render():
                     return False

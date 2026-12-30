@@ -2,7 +2,9 @@ from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime, timedelta
 import niquests as requests
 import logging
-from typing import List, Dict, Tuple
+import math
+import re
+from typing import List, Dict, Optional, Tuple
 import os
 import dotenv
 from dithering import draw_dithered_box, draw_multicolor_dither_with_text
@@ -134,6 +136,81 @@ def _parse_lines(lines_str: str) -> list:
         except ValueError as e:
             logger.error(f"Invalid bus line number format: {e}")
             return []
+
+
+_BUS_TIME_PREFIX_RE = re.compile(r"^[\s⚡🕒\ufe0f]+")
+_BUS_MINUTES_RE = re.compile(r"^(-?\d+)(?:\s*(?:'|m|min|mins))?$", re.IGNORECASE)
+
+
+def _strip_bus_time_prefix(value) -> str:
+    return _BUS_TIME_PREFIX_RE.sub("", str(value)).strip()
+
+
+def is_valid_bus_time(value) -> bool:
+    """Return True if a bus time token represents an arrival rather than a placeholder."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return not (math.isnan(value) or math.isinf(value))
+    cleaned = _strip_bus_time_prefix(value)
+    return bool(cleaned and cleaned != "--")
+
+
+def parse_bus_wait_minutes(value) -> Optional[int]:
+    """Parse a formatted bus waiting-time token into integer minutes.
+
+    Returns 0 for imminent-arrival markers like "↓↓" and "⚡↓↓".
+    Returns None for placeholders ("", "--") and unparseable strings so callers
+    never mistake unknown formats for far-away arrivals.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return int(value)
+    cleaned = _strip_bus_time_prefix(value)
+    if not cleaned or cleaned == "--":
+        return None
+    if cleaned == "↓↓":
+        return 0
+    match = _BUS_MINUTES_RE.match(cleaned)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def filter_valid_bus_data(bus_data: Optional[List[Dict]]) -> List[Dict]:
+    """Return bus entries that contain at least one non-placeholder arrival time."""
+    if not bus_data:
+        return []
+    return [
+        bus
+        for bus in bus_data
+        if any(is_valid_bus_time(value) for value in (bus.get("times") or ()))
+    ]
+
+
+def has_nearby_bus_arrival(
+    bus_data: Optional[List[Dict]], max_wait_minutes: Optional[int]
+) -> bool:
+    """Return True if at least one valid arrival is within max_wait_minutes.
+
+    Unparseable non-placeholder tokens are treated as nearby so unexpected
+    provider strings never hide live departures. Setting max_wait_minutes to
+    None or <= 0 disables the distance threshold.
+    """
+    threshold_enabled = max_wait_minutes is not None and max_wait_minutes > 0
+    for bus in bus_data or ():
+        for value in bus.get("times") or ():
+            if not is_valid_bus_time(value):
+                continue
+            if not threshold_enabled:
+                return True
+            minutes = parse_bus_wait_minutes(value)
+            if minutes is None or minutes <= max_wait_minutes:
+                return True
+    return False
 
 class BusService:
     def __init__(self):

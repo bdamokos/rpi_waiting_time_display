@@ -8,7 +8,12 @@ from display_adapter import display_full_refresh, initialize_display, display_cl
 import time
 from datetime import datetime, timedelta
 from weather.display import WeatherService, draw_weather_display
-from bus_service import BusService, update_display
+from bus_service import (
+    BusService,
+    filter_valid_bus_data,
+    has_nearby_bus_arrival,
+    update_display,
+)
 import importlib
 import log_config
 import random
@@ -71,6 +76,25 @@ DISPLAY_REFRESH_MINIMAL_TIME = int(os.getenv("refresh_minimal_time", 30))
 DISPLAY_REFRESH_FULL_INTERVAL = int(os.getenv("refresh_full_interval", 3600))
 WEATHER_UPDATE_INTERVAL = int(os.getenv("refresh_weather_interval", 600))
 BUS_DATA_MAX_AGE = max(90, DISPLAY_REFRESH_INTERVAL)  # Ensure bus data doesn't become stale before next refresh
+DEFAULT_MAX_BUS_WAIT_MINUTES = 60
+
+
+def _configured_max_bus_wait_minutes(raw_value=None):
+    """Return configured max bus wait threshold in minutes, or None when disabled."""
+    if raw_value is None:
+        raw_value = os.getenv("max_bus_wait_minutes")
+    if raw_value is None or str(raw_value).strip() == "":
+        return DEFAULT_MAX_BUS_WAIT_MINUTES
+    try:
+        minutes = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid max_bus_wait_minutes value %r, using default %d",
+            raw_value,
+            DEFAULT_MAX_BUS_WAIT_MINUTES,
+        )
+        return DEFAULT_MAX_BUS_WAIT_MINUTES
+    return minutes if minutes > 0 else None
 
 weather_enabled = True if os.getenv("weather_enabled", "true").lower() == "true" else False
 transit_enabled = True if os.getenv("transit_enabled", "true").lower() == "true" else False
@@ -292,7 +316,7 @@ class BusManager:
         data, error_message, stop_name = self.get_bus_data()
         if error_message:
             return None
-        return data
+        return filter_valid_bus_data(data)
 
     def get_stop_name(self):
         """Get the current stop name"""
@@ -393,6 +417,7 @@ class DisplayManager:
         self._last_screen_owner = None
         self.prefetch_offset = 10  # seconds before display update to fetch new data
         self.display_interval = DISPLAY_REFRESH_INTERVAL
+        self.max_bus_wait_minutes = _configured_max_bus_wait_minutes()
         self.next_update_time = None
         self.next_prefetch_time = None
         self.token_usage_client = TokenUsageClient()
@@ -472,6 +497,33 @@ class DisplayManager:
 
     def _vacation_privacy(self):
         return getattr(self, "vacation_privacy", VacationPrivacyMode())
+
+    def _max_bus_wait_minutes(self):
+        if hasattr(self, "max_bus_wait_minutes"):
+            return self.max_bus_wait_minutes
+        return _configured_max_bus_wait_minutes()
+
+    def _should_fallback_from_far_bus_data(self, valid_bus_data):
+        if not valid_bus_data:
+            return False
+        max_wait = self._max_bus_wait_minutes()
+        if max_wait is None or max_wait <= 0:
+            return False
+        return not has_nearby_bus_arrival(valid_bus_data, max_wait)
+
+    def _draw_weather_fallback(self, weather_data, current_time=None):
+        set_base_image = (
+            not self.in_weather_mode or self.current_display_mode != "weather"
+        )
+        self.in_weather_mode = True
+        if set_base_image:
+            draw_weather_display(self.epd, weather_data, set_base_image=True)
+        else:
+            draw_weather_display(self.epd, weather_data)
+        self.current_display_mode = "weather"
+        if current_time is not None:
+            self.last_weather_data = weather_data
+            self.last_weather_update = current_time
 
     def _scheduled_mode(self, current_time):
         scheduled_mode = self.display_schedule.mode_at(current_time)
@@ -835,10 +887,7 @@ class DisplayManager:
             else:
                 bus_data, error_message, stop_name = self.bus_manager.get_bus_data()
                 weather_data = self.weather_manager.get_weather_data() if weather_enabled else None
-                valid_bus_data = [
-                    bus for bus in bus_data
-                    if any(value and value != "--" for value in bus["times"])
-                ]
+                valid_bus_data = filter_valid_bus_data(bus_data)
                 rendered = bool(valid_bus_data and not error_message)
                 if rendered:
                     update_display(
@@ -1136,18 +1185,17 @@ class DisplayManager:
                 weather_data = self.weather_manager.get_weather_data() if weather_enabled else None
                 privacy = self._vacation_privacy()
                 
-                valid_bus_data = [
-                    bus for bus in bus_data 
-                    if any(time and time != "--" and time != "" for time in bus["times"])
-                ]
+                valid_bus_data = filter_valid_bus_data(bus_data)
+                bus_arrivals_far_away = (
+                    not error_message
+                    and self._should_fallback_from_far_bus_data(valid_bus_data)
+                )
+                can_show_weather = bool(
+                    weather_enabled and weather_data and not privacy.blocks("weather")
+                )
                 
                 # Check if we have any bus data at all
-                if (
-                    scheduled_mode == "weather"
-                    and weather_enabled
-                    and weather_data
-                    and not privacy.blocks("weather")
-                ):
+                if scheduled_mode == "weather" and can_show_weather:
                     logger.info("Initial display: scheduled weather mode")
                     draw_weather_display(
                         self.epd,
@@ -1157,20 +1205,18 @@ class DisplayManager:
                     self.in_weather_mode = True
                     self.current_display_mode = "weather"
                 elif (
-                    not bus_data
+                    not valid_bus_data
                     and not error_message
-                    and weather_enabled
-                    and weather_data
-                    and not privacy.blocks("weather")
+                    and can_show_weather
                 ):
                     logger.info("Initial display: no bus data available, showing weather data")
-                    if not self.in_weather_mode:
-                        # We're switching to weather mode, set base image for partial updates
-                        self.in_weather_mode = True
-                        draw_weather_display(self.epd, weather_data, set_base_image=True)
-                        self.current_display_mode = "weather"
-                    else:
-                        draw_weather_display(self.epd, weather_data)
+                    self._draw_weather_fallback(weather_data)
+                elif bus_arrivals_far_away and can_show_weather:
+                    logger.info(
+                        "Initial display: next bus arrival is more than %s minutes away, showing weather data",
+                        self._max_bus_wait_minutes(),
+                    )
+                    self._draw_weather_fallback(weather_data)
                 elif (
                     valid_bus_data
                     and not error_message
@@ -1185,20 +1231,9 @@ class DisplayManager:
                     else:
                         update_display(self.epd, weather_data, valid_bus_data, error_message, stop_name)
                         self.current_display_mode = "transit"
-                elif (
-                    weather_enabled
-                    and weather_data
-                    and not privacy.blocks("weather")
-                ):
+                elif can_show_weather:
                     logger.info("Initial display: showing weather data")
-                    if not self.in_weather_mode:
-                        # We're switching to weather mode, set base image for partial updates
-                        self.in_weather_mode = True
-                        draw_weather_display(self.epd, weather_data, set_base_image=True)
-                        self.current_display_mode = "weather"
-                    else:
-                        draw_weather_display(self.epd, weather_data)
-                        self.current_display_mode = "weather"
+                    self._draw_weather_fallback(weather_data)
                 else:
                     logger.warning("No valid data for initial display")
                 
@@ -1222,6 +1257,111 @@ class DisplayManager:
             self.next_prefetch_time = self.next_update_time - timedelta(seconds=self.prefetch_offset)
             logger.debug(f"Next prefetch scheduled for {self.next_prefetch_time.strftime('%H:%M:%S')}")
         logger.debug(f"Next update scheduled for {self.next_update_time.strftime('%H:%M:%S')}")
+
+    def _run_periodic_display_update(self, current_time):
+        """Render one scheduled periodic display cycle when no plugin owns the screen."""
+        logger.debug("Updating display...")
+        weather_data = self.weather_manager.get_weather_data() if weather_enabled else None
+        valid_bus_data = self.bus_manager.get_valid_bus_data() if transit_enabled else None
+        error_message = None
+        stop_name = self.bus_manager.get_stop_name() if transit_enabled else None
+
+        with self._display_lock:
+            if not self.screen_arbiter.can_render():
+                with self._prefetch_lock:
+                    self.prefetch_done = False
+                return False
+            scheduled_mode = self._scheduled_mode(current_time)
+            if self._is_ynab_mode(scheduled_mode):
+                if self._draw_ynab(current_time):
+                    self.last_display_update = datetime.now()
+                    logger.info("YNAB display updated successfully")
+                    scheduled_mode = "rendered"
+                else:
+                    scheduled_mode = self._privacy_safe_mode(
+                        self._ynab_fallback_mode()
+                    )
+            if self._is_token_mode(scheduled_mode):
+                if self._draw_token_usage(
+                    current_time,
+                    require_active=scheduled_mode == "token",
+                ):
+                    self.last_display_update = datetime.now()
+                    logger.info("Token usage display updated successfully")
+                    scheduled_mode = "rendered"
+                else:
+                    scheduled_mode = self._privacy_safe_mode(
+                        self._token_fallback_mode()
+                    )
+            privacy = self._vacation_privacy()
+            bus_arrivals_far_away = (
+                not error_message
+                and self._should_fallback_from_far_bus_data(valid_bus_data)
+            )
+            can_show_weather = bool(
+                weather_enabled and weather_data and not privacy.blocks("weather")
+            )
+            # Check if we have any bus data at all
+            if scheduled_mode == "rendered":
+                pass
+            elif scheduled_mode == "weather" and can_show_weather:
+                logger.info("Updating scheduled weather display...")
+                draw_weather_display(
+                    self.epd,
+                    weather_data,
+                    set_base_image=self.current_display_mode != "weather",
+                )
+                self.in_weather_mode = True
+                self.current_display_mode = "weather"
+                self.last_weather_data = weather_data
+                self.last_weather_update = current_time
+                self.last_display_update = datetime.now()
+            elif (
+                (not valid_bus_data or bus_arrivals_far_away)
+                and not error_message
+                and can_show_weather
+            ):
+                if bus_arrivals_far_away:
+                    logger.info(
+                        "Next bus arrival is more than %s minutes away, switching to weather mode...",
+                        self._max_bus_wait_minutes(),
+                    )
+                else:
+                    logger.info("No bus data available, switching to weather mode...")
+                self._draw_weather_fallback(weather_data, current_time=current_time)
+                self.last_display_update = datetime.now()
+                logger.info("Weather display updated successfully")
+            elif (
+                valid_bus_data
+                and not error_message
+                and not privacy.blocks("transit")
+            ):
+                logger.info("Updating bus display...")
+                # Pass the full weather data object to update_display
+                if self.in_weather_mode:
+                    # We're switching from weather mode, set base image for partial updates
+                    self.in_weather_mode = False
+                    update_display(self.epd, weather_data, valid_bus_data, error_message, stop_name, set_base_image=True)
+                    self.current_display_mode = "transit"
+                else:
+                    update_display(
+                        self.epd,
+                        weather_data,
+                        valid_bus_data,
+                        error_message,
+                        stop_name,
+                        set_base_image=self.current_display_mode != "transit",
+                    )
+                    self.current_display_mode = "transit"
+                self.last_display_update = datetime.now()
+                self.update_count += 1
+                logger.info("Bus display updated successfully")
+            elif can_show_weather:
+                logger.info("Updating weather display...")
+                self._draw_weather_fallback(weather_data, current_time=current_time)
+                self.last_display_update = datetime.now()
+                logger.info("Weather display updated successfully")
+        return True
 
     def _check_display_updates(self):
         """Continuously check for updates and switch modes as needed"""
@@ -1307,121 +1447,8 @@ class DisplayManager:
                     current_time >= self.next_update_time
                     and self.screen_arbiter.can_render()
                 ):
-                    logger.debug("Updating display...")
-                    weather_data = self.weather_manager.get_weather_data() if weather_enabled else None
-                    valid_bus_data = self.bus_manager.get_valid_bus_data() if transit_enabled else None
-                    error_message = None
-                    stop_name = self.bus_manager.get_stop_name() if transit_enabled else None
-
-                    with self._display_lock:
-                        if not self.screen_arbiter.can_render():
-                            with self._prefetch_lock:
-                                self.prefetch_done = False
-                            continue
-                        scheduled_mode = self._scheduled_mode(current_time)
-                        if self._is_ynab_mode(scheduled_mode):
-                            if self._draw_ynab(current_time):
-                                self.last_display_update = datetime.now()
-                                logger.info("YNAB display updated successfully")
-                                scheduled_mode = "rendered"
-                            else:
-                                scheduled_mode = self._privacy_safe_mode(
-                                    self._ynab_fallback_mode()
-                                )
-                        if self._is_token_mode(scheduled_mode):
-                            if self._draw_token_usage(
-                                current_time,
-                                require_active=scheduled_mode == "token",
-                            ):
-                                self.last_display_update = datetime.now()
-                                logger.info("Token usage display updated successfully")
-                                scheduled_mode = "rendered"
-                            else:
-                                scheduled_mode = self._privacy_safe_mode(
-                                    self._token_fallback_mode()
-                                )
-                        privacy = self._vacation_privacy()
-                        # Check if we have any bus data at all
-                        if scheduled_mode == "rendered":
-                            pass
-                        elif (
-                            scheduled_mode == "weather"
-                            and weather_enabled
-                            and weather_data
-                            and not privacy.blocks("weather")
-                        ):
-                            logger.info("Updating scheduled weather display...")
-                            draw_weather_display(
-                                self.epd,
-                                weather_data,
-                                set_base_image=self.current_display_mode != "weather",
-                            )
-                            self.in_weather_mode = True
-                            self.current_display_mode = "weather"
-                            self.last_weather_data = weather_data
-                            self.last_weather_update = current_time
-                            self.last_display_update = datetime.now()
-                        elif (
-                            not valid_bus_data
-                            and not error_message
-                            and weather_enabled
-                            and weather_data
-                            and not privacy.blocks("weather")
-                        ):
-                            logger.info("No bus data available, switching to weather mode...")
-                            if not self.in_weather_mode:
-                                # We're switching to weather mode, set base image for partial updates
-                                self.in_weather_mode = True
-                                draw_weather_display(self.epd, weather_data, set_base_image=True)
-                                self.current_display_mode = "weather"
-                            else:
-                                draw_weather_display(self.epd, weather_data)
-                            self.last_weather_data = weather_data
-                            self.last_weather_update = current_time
-                            self.last_display_update = datetime.now()
-                            logger.info("Weather display updated successfully")
-                        elif (
-                            valid_bus_data
-                            and not error_message
-                            and not privacy.blocks("transit")
-                        ):
-                            logger.info("Updating bus display...")
-                            # Pass the full weather data object to update_display
-                            if self.in_weather_mode:
-                                # We're switching from weather mode, set base image for partial updates
-                                self.in_weather_mode = False
-                                update_display(self.epd, weather_data, valid_bus_data, error_message, stop_name, set_base_image=True)
-                                self.current_display_mode = "transit"
-                            else:
-                                update_display(
-                                    self.epd,
-                                    weather_data,
-                                    valid_bus_data,
-                                    error_message,
-                                    stop_name,
-                                    set_base_image=self.current_display_mode != "transit",
-                                )
-                                self.current_display_mode = "transit"
-                            self.last_display_update = datetime.now()
-                            self.update_count += 1
-                            logger.info("Bus display updated successfully")
-                        elif (
-                            weather_enabled
-                            and weather_data
-                            and not privacy.blocks("weather")
-                        ):
-                            logger.info("Updating weather display...")
-                            if not self.in_weather_mode:
-                                # We're switching to weather mode, set base image for partial updates
-                                self.in_weather_mode = True
-                                draw_weather_display(self.epd, weather_data, set_base_image=True)
-                                self.current_display_mode = "weather"
-                            else:
-                                draw_weather_display(self.epd, weather_data)
-                            self.last_weather_data = weather_data
-                            self.last_weather_update = current_time
-                            self.last_display_update = datetime.now()
-                            logger.info("Weather display updated successfully")
+                    if not self._run_periodic_display_update(current_time):
+                        continue
 
                     # Schedule next update cycle
                     self._schedule_next_update()

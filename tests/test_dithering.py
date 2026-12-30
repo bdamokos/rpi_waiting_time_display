@@ -1,7 +1,12 @@
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 from display_adapter import DisplayAdapter, MockDisplay
-from dithering import draw_dithered_box, draw_multicolor_dither
+from dithering import (
+    calculate_brightness,
+    draw_dithered_box,
+    draw_multicolor_dither,
+    draw_multicolor_dither_with_text,
+)
 from color_utils import find_optimal_colors
 import os
 import textwrap
@@ -198,6 +203,62 @@ def test_color_dithering(display_type, hex_color, tmp_path):
     # All ratios should be between 0 and 1
     for _, ratio in colors_with_ratios:
         assert 0 <= ratio <= 1, f"Individual ratio should be between 0 and 1 for {hex_color}"
+
+
+@pytest.mark.parametrize("display_type,colors,expected_ink", [
+    ("bw", [("red", 0.8), ("black", 0.2)], 1),
+    ("bw", [("yellow", 0.8), ("white", 0.2)], 0),
+    ("bw", [("red", 1.0)], 1),
+    ("bw", [("red", 1.0), ("black", 0.0)], 1),
+    ("bwry", [("red", 1.0)], (255, 255, 255)),
+    ("bwry", [("yellow", 1.0)], (0, 0, 0)),
+    ("bwry", [("red", 0.7), ("white", 0.3)], (255, 255, 255)),
+    ("bwry", [("red", 0.5), ("white", 0.5)], (0, 0, 0)),
+])
+def test_line_number_contrasts_with_rendered_background(monkeypatch, display_type, colors, expected_ink):
+    monkeypatch.setenv("mock_display_type", display_type)
+    display = MockDisplay()
+    image = Image.new("1" if display.is_bw_display else "RGB", (60, 32))
+    draw = ImageDraw.Draw(image)
+    draw.fontmode = "1"
+    font = ImageFont.load_default()
+    draw_multicolor_dither(draw, display, 0, 0, 60, 32, colors)
+    background = image.copy()
+
+    bbox = draw_multicolor_dither_with_text(draw, display, 0, 0, 60, 32, "64", colors, font)
+
+    assert bbox == draw.textbbox((0, 0), "64", font=font)
+    changed = {
+        image.getpixel((x, y))
+        for x in range(image.width)
+        for y in range(image.height)
+        if image.getpixel((x, y)) != background.getpixel((x, y))
+    }
+    assert changed == {expected_ink}
+
+
+def test_unsupported_ink_alias_is_filtered_before_calculating_brightness(monkeypatch):
+    monkeypatch.setenv("mock_display_type", "bwry")
+    display = MockDisplay()
+    display.YELLOW = display.BLACK
+    image = Image.new("RGB", (60, 32))
+    colors = [("yellow", 0.8), ("black", 0.2)]
+    brightness = draw_multicolor_dither(ImageDraw.Draw(image), display, 0, 0, *image.size, colors)
+    assert brightness == 0
+    assert image.getcolors() == [(60 * 32, display.BLACK)]
+
+
+@pytest.mark.parametrize("size", [(60, 32), (4, 4), (1, 3), (2, 1)])
+def test_multicolor_brightness_matches_pixels_including_outline(monkeypatch, size):
+    monkeypatch.setenv("mock_display_type", "bwry")
+    display = MockDisplay()
+    image = Image.new("RGB", size)
+    colors = [("white", 0.34), ("red", 0.33), ("black", 0.33)]
+    brightness = draw_multicolor_dither(ImageDraw.Draw(image), display, 0, 0, *size, colors)
+
+    expected = sum(count * calculate_brightness(rgb) for count, rgb in image.getcolors())
+    assert brightness == pytest.approx(expected / (image.width * image.height))
+
 
 def test_color_ratios():
     """Test that color ratios are reasonable for each input color"""

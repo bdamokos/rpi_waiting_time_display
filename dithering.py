@@ -227,7 +227,7 @@ def draw_dots_dither(draw, epd, x, y, width, height, text, primary_color, second
 
 
 def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
-    """Draw a block using multiple colors with specified ratios using a checkerboard pattern"""
+    """Draw a multicolor block and return the brightness of the resulting pattern."""
     # Only include colors that the display supports
     epd_colors = {
         'white': ((255, 255, 255), epd.WHITE),
@@ -235,11 +235,11 @@ def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
     }
 
     # Add RED if supported
-    if hasattr(epd, 'RED'):
+    if not epd.is_bw_display and hasattr(epd, 'RED') and epd.RED not in (epd.BLACK, 0x00):
         epd_colors['red'] = ((255, 0, 0), epd.RED)
 
     # Add YELLOW if supported
-    if hasattr(epd, 'YELLOW'):
+    if not epd.is_bw_display and hasattr(epd, 'YELLOW') and epd.YELLOW not in (epd.BLACK, 0x00):
         epd_colors['yellow'] = ((255, 255, 0), epd.YELLOW)
 
     if epd.is_bw_display:
@@ -247,7 +247,7 @@ def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
         epd_colors['black'] = ((0, 0, 0), 0)
 
     # Filter out any colors that aren't supported by the display
-    valid_colors = [(color, ratio) for color, ratio in colors_with_ratios if color in epd_colors]
+    valid_colors = [(color, ratio) for color, ratio in colors_with_ratios if color in epd_colors and ratio > 0]
 
     # If no valid colors remain, fallback to black and white
     if not valid_colors:
@@ -262,7 +262,7 @@ def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
     if len(valid_colors) == 1:
         color_name = valid_colors[0][0]
         draw.rectangle([x, y, x + width - 1, y + height - 1], fill=epd_colors[color_name][1])
-        return
+        return calculate_brightness(epd_colors[color_name][0])
 
     # Create cumulative ratios for easier color selection
     cumulative_ratios = []
@@ -272,12 +272,15 @@ def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
         cumulative_ratios.append((color, cumsum))
 
     # Count actual pixels of each color for verification
+    primary_color = max(valid_colors, key=lambda x: x[1])[0]
     color_counts = {color: 0 for color, _ in valid_colors}
     total_pixels = width * height
+    # The outline replaces the edge pixels, including on blocks smaller than 3x3.
+    color_counts[primary_color] = total_pixels - max(width - 2, 0) * max(height - 2, 0)
 
     # Create checkerboard pattern with offset rows
-    for i in range(width):
-        for j in range(height):
+    for i in range(1, width - 1):
+        for j in range(1, height - 1):
             # Offset every other row by one pixel
             offset = (j % 2) * 1
             # Use the offset in the pattern calculation
@@ -301,18 +304,20 @@ def draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios):
             draw.point((x + i, y + j), fill=epd_colors[chosen_color][1])
 
     # Draw border in the dominant color
-    primary_color = max(valid_colors, key=lambda x: x[1])[0]
     draw.rectangle([x, y, x + width - 1, y + height - 1], outline=epd_colors[primary_color][1])
 
     # Log actual ratios achieved
-    for color, _ in valid_colors:
-        actual_ratio = color_counts[color] / total_pixels
+    brightness = 0.0
+    for color, count in color_counts.items():
+        actual_ratio = count / total_pixels
+        brightness += calculate_brightness(epd_colors[color][0]) * actual_ratio
         #logging.debug(f"Color {color}: target ratio = {dict(valid_colors)[color]:.2f}, actual ratio = {actual_ratio:.2f}")
+    return brightness
 
 def draw_multicolor_dither_with_text(draw, epd, x, y, width, height, text, colors_with_ratios, font):
     """Draw a block using multiple colors with specified ratios using a checkerboard pattern, and add text on top"""
     # Draw the dithered background
-    draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios)
+    brightness = draw_multicolor_dither(draw, epd, x, y, width, height, colors_with_ratios)
 
     # Add text on top
     text_bbox = draw.textbbox((0, 0), text, font=font)
@@ -320,10 +325,9 @@ def draw_multicolor_dither_with_text(draw, epd, x, y, width, height, text, color
     text_y = y + (height - (text_bbox[3] - text_bbox[1])) // 2 - 5
 
     # Use white text for dark backgrounds, black text for light backgrounds
-    primary_color = max(colors_with_ratios, key=lambda x: x[1])[0]
-    text_color = epd.WHITE if primary_color == 'black' else epd.BLACK
+    text_color = epd.WHITE if brightness < 0.5 else epd.BLACK
     if epd.is_bw_display:
-        text_color = 1 if primary_color == 'black' else 0
+        text_color = 1 if brightness < 0.5 else 0
 
     draw.text((text_x, text_y), text, font=font, fill=text_color)
     return text_bbox

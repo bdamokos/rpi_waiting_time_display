@@ -12,6 +12,7 @@ from bus_service import (
     BusService,
     filter_valid_bus_data,
     has_nearby_bus_arrival,
+    is_valid_bus_time,
     update_display,
 )
 import importlib
@@ -508,6 +509,13 @@ class DisplayManager:
             return False
         max_wait = self._max_bus_wait_minutes()
         if max_wait is None or max_wait <= 0:
+            return False
+        has_any_arrival = any(
+            is_valid_bus_time(value)
+            for bus in valid_bus_data
+            for value in (bus.get("times") or ())
+        )
+        if not has_any_arrival:
             return False
         return not has_nearby_bus_arrival(valid_bus_data, max_wait)
 

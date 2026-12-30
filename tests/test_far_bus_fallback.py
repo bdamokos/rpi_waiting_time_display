@@ -274,3 +274,36 @@ def test_manual_transit_override_still_renders_far_arrivals_but_rejects_placehol
         "transit", manager.OVERRIDE_SCREEN_OWNER, lambda: True
     )
     assert rendered_placeholder is False
+
+
+def test_periodic_update_keeps_message_only_end_of_service_lines(monkeypatch):
+    ended_line = {
+        "line": "64",
+        "times": [""],
+        "messages": ["End of service"],
+        "colors": [("black", 1.0)],
+    }
+    manager = _make_manager(
+        monkeypatch, [ended_line], max_wait=60, weather_enabled=False
+    )
+
+    assert manager._run_periodic_display_update(datetime.now())
+    assert manager.shown[-1][0] == "transit"
+    assert manager.shown[-1][2] == [ended_line]
+
+
+def test_mixed_running_and_end_of_service_lines_both_remain_visible(monkeypatch):
+    running_line = _bus(["5'"], line="59")
+    ended_line = {
+        "line": "64",
+        "times": [""],
+        "messages": ["End of service"],
+        "colors": [("black", 1.0)],
+    }
+    manager = _make_manager(
+        monkeypatch, [running_line, ended_line], max_wait=60, weather_enabled=True
+    )
+
+    assert manager._run_periodic_display_update(datetime.now())
+    assert manager.shown[-1][0] == "transit"
+    assert manager.shown[-1][2] == [running_line, ended_line]

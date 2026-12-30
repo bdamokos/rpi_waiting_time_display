@@ -180,14 +180,23 @@ def parse_bus_wait_minutes(value) -> Optional[int]:
     return int(match.group(1))
 
 
+def has_bus_message(bus: Dict) -> bool:
+    """Return True if a bus entry carries a non-empty display message (e.g. End of service)."""
+    return any(
+        msg is not None and str(msg).strip() != ""
+        for msg in (bus.get("messages") or ())
+    )
+
+
 def filter_valid_bus_data(bus_data: Optional[List[Dict]]) -> List[Dict]:
-    """Return bus entries that contain at least one non-placeholder arrival time."""
+    """Return bus entries that contain at least one non-placeholder arrival time or display message."""
     if not bus_data:
         return []
     return [
         bus
         for bus in bus_data
         if any(is_valid_bus_time(value) for value in (bus.get("times") or ()))
+        or has_bus_message(bus)
     ]
 
 

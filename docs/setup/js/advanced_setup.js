@@ -47,8 +47,14 @@ const SETTING_GROUPS = {
             flight_check_interval: {
                 type: "number",
                 label: "Flight Check Interval (seconds)",
-                description: "How often to check for flights. Keep this lower than refresh_minimal_time but above 1 second.",
+                description: "How often to check for flights when none are nearby (minimum 1 second).",
                 default: 5
+            },
+            flight_active_check_interval: {
+                type: "number",
+                label: "Active Flight Check Interval (seconds)",
+                description: "How often to poll flights and refresh partial-update displays when flights are nearby or in flight mode (minimum 1 second).",
+                default: 2
             },
             flight_max_radius: {
                 type: "number",

@@ -89,9 +89,36 @@ dotenv.load_dotenv(override=True)
 lat = os.getenv('Coordinates_LAT')
 lon = os.getenv('Coordinates_LNG')
 
+MIN_FLIGHT_CHECK_INTERVAL = 1
+DEFAULT_FLIGHT_CHECK_INTERVAL = 5
+DEFAULT_FLIGHT_ACTIVE_CHECK_INTERVAL = 2
+
+
+def parse_flight_interval_env(name, default, minimum=MIN_FLIGHT_CHECK_INTERVAL):
+    """Parse a positive integer polling interval from an environment variable."""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return max(minimum, int(default))
+    try:
+        return max(minimum, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid %s value %r, using default %s",
+            name,
+            raw,
+            default,
+        )
+        return max(minimum, int(default))
+
+
 radius = int(os.getenv('flight_max_radius', 3))
-flight_check_interval = int(os.getenv('flight_check_interval', 10))
-ADSB_REQUEST_INTERVAL = max(1, int(os.getenv('adsb_request_interval', 15)))
+flight_check_interval = parse_flight_interval_env(
+    'flight_check_interval', DEFAULT_FLIGHT_CHECK_INTERVAL
+)
+flight_active_check_interval = parse_flight_interval_env(
+    'flight_active_check_interval', DEFAULT_FLIGHT_ACTIVE_CHECK_INTERVAL
+)
+ADSB_REQUEST_INTERVAL = parse_flight_interval_env('adsb_request_interval', 15)
 aeroapi_enabled = os.getenv("aeroapi_enabled", "false").lower() == "true"
 aeroapi_key = os.getenv("aeroapi_key")
 aeroapi_enable_paid_usage = os.getenv("aeroapi_enable_paid_usage", "false").lower() == "true"
@@ -320,9 +347,33 @@ def fetch_adsb_point(lat, lon, radius):
     return None
 
 
-def get_adsb_request_interval(display_check_interval):
-    """Keep external position requests slower than local display checks."""
-    return max(display_check_interval, ADSB_REQUEST_INTERVAL)
+def get_adsb_request_interval(
+    display_check_interval,
+    active=False,
+    active_check_interval=None,
+):
+    """Return the external ADS-B request interval in seconds.
+
+    When idle, keep external position requests at least as slow as
+    ADSB_REQUEST_INTERVAL. When flights are nearby or flight mode is active,
+    allow faster polling down to the 1 request/second API limit.
+    """
+    if active:
+        target = (
+            flight_active_check_interval
+            if active_check_interval is None
+            else active_check_interval
+        )
+        return max(MIN_FLIGHT_CHECK_INTERVAL, target)
+    return max(
+        MIN_FLIGHT_CHECK_INTERVAL,
+        display_check_interval,
+        ADSB_REQUEST_INTERVAL,
+    )
+
+
+def _has_airborne_flights(flights):
+    return any(flight.get('altitude') != "ground" for flight in flights)
 
 
 @lru_cache(maxsize=1024)
@@ -338,106 +389,184 @@ def haversine(lat1, lon1, lat2, lon2):
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
     return R * c / 1000
 
-def gather_flights_within_radius(lat, lon, radius=radius*2, distance_threshold=radius, flight_check_interval=flight_check_interval, aeroapi_enabled=False):
+def gather_flights_within_radius(
+    lat,
+    lon,
+    radius=radius*2,
+    distance_threshold=radius,
+    flight_check_interval=flight_check_interval,
+    aeroapi_enabled=False,
+    active_check_interval=None,
+    is_polling_active=None,
+    is_cooldown_active=None,
+    start_thread=True,
+):
     """Gather flights within radius and return a function to get flights within threshold"""
     monitored_flights = []
     lock = Lock()
     stop_event = Event()  # Create stop_event here
     # Initialize backoff with 1 minute initial and 1 hour max
     _backoff = ExponentialBackoff(initial_backoff=60, max_backoff=3600)
-    request_interval = get_adsb_request_interval(flight_check_interval)
+    idle_check_interval = max(MIN_FLIGHT_CHECK_INTERVAL, int(flight_check_interval))
+    resolved_active_interval = max(
+        MIN_FLIGHT_CHECK_INTERVAL,
+        flight_active_check_interval
+        if active_check_interval is None
+        else int(active_check_interval),
+    )
+    last_check_time = None
     logger.debug(f"Monitoring flights within {radius}km of {lat}, {lon}, with threshold {distance_threshold} km")
-    
+
+    def has_nearby_flights():
+        with lock:
+            return _has_airborne_flights(monitored_flights)
+
+    def should_poll_actively():
+        if callable(is_cooldown_active) and is_cooldown_active():
+            return False
+        if has_nearby_flights():
+            return True
+        if callable(is_polling_active) and is_polling_active():
+            return True
+        return False
+
+    def current_request_interval():
+        return get_adsb_request_interval(
+            idle_check_interval,
+            active=should_poll_actively(),
+            active_check_interval=resolved_active_interval,
+        )
+
+    def poll_once(current_time=None):
+        nonlocal last_check_time
+        current_time = time.time() if current_time is None else current_time
+        request_interval = current_request_interval()
+
+        # Ensure minimum interval between checks
+        if last_check_time is not None and (current_time - last_check_time) < request_interval:
+            return False
+
+        # Check if we should retry based on backoff
+        if not _backoff.should_retry():
+            logger.warning(f"Skipping flight data request, backing off until {_backoff.get_retry_time_str()}")
+            return False
+
+        try:
+            data = fetch_adsb_point(lat, lon, radius)
+            if data is not None:
+                logger.debug(f"Found {len(data['ac']) if data and 'ac' in data else 0} flights.")
+
+                with lock:
+                    # Clear old flights that haven't been updated recently
+                    # Aircraft without a current position cannot be ranked by distance
+                    positioned = [
+                        flight for flight in data.get('ac', [])
+                        if flight.get('hex') and flight.get('lat') is not None and flight.get('lon') is not None
+                    ]
+                    current_hex_ids = {flight['hex'] for flight in positioned}
+                    monitored_flights[:] = [f for f in monitored_flights if f['hex'] in current_hex_ids]
+
+                    # Update or add new flights
+                    for flight in positioned:
+                        hex_id = flight.get('hex')
+                        current_distance = haversine(lat, lon, flight.get('lat'), flight.get('lon'))
+
+                        # Update existing flight or add new one
+                        existing_flight = next((f for f in monitored_flights if f['hex'] == hex_id), None)
+                        if existing_flight:
+                            existing_flight['last_distance'] = current_distance
+                            existing_flight['lat'] = flight.get('lat', existing_flight.get('lat', ''))
+                            existing_flight['lon'] = flight.get('lon', existing_flight.get('lon', ''))
+                            if 'alt_baro' in flight:
+                                existing_flight['altitude'] = flight.get('alt_baro', '')
+                            if 'gs' in flight:
+                                existing_flight['ground_speed'] = flight.get('gs')
+                            if 'true_heading' in flight:
+                                existing_flight['heading'] = flight.get('true_heading', '')
+                            if flight.get('flight') and flight.get('flight', '').strip():
+                                existing_flight['callsign'] = flight.get('flight', '').strip()
+                            existing_flight['last_update'] = current_time
+                        else:
+                            monitored_flights.append({
+                                'hex': hex_id,
+                                'last_distance': current_distance,
+                                'callsign': flight.get('flight', '').strip(),
+                                'lat': flight.get('lat', ''),
+                                'lon': flight.get('lon', ''),
+                                'registration': flight.get('r', ''),
+                                'description': flight.get('desc', ''),
+                                'operator': flight.get('ownOp', ''),
+                                'aircraft_type': flight.get('t', ''),
+                                'aircraft_year': flight.get('year'),
+                                'ground_speed': flight.get('gs'),
+                                'squawk': flight.get('squawk', ''),
+                                'emergency': flight.get('emergency', ''),
+                                'altitude': flight.get('alt_baro', ''),
+                                'heading': flight.get('true_heading', ''),
+                                'last_update': current_time
+                            })
+                _backoff.update_backoff_state(True)
+            else:
+                _backoff.update_backoff_state(False)
+                logger.error("All configured ADS-B providers failed")
+
+            last_check_time = current_time
+            return True
+
+        except Exception as e:
+            _backoff.update_backoff_state(False)
+            logger.error(f"Error gathering flight data: {e}")
+            last_check_time = current_time
+            return False
+
     def gather_data():
-        last_check_time = 0  # Track last check time
-        
         while not stop_event.is_set():
             current_time = time.time()
-            
-            # Ensure minimum interval between checks
-            if current_time - last_check_time < request_interval:
-                time.sleep(1)  # Short sleep to prevent CPU spinning
-                continue
 
             # Check if we should retry based on backoff
             if not _backoff.should_retry():
                 logger.warning(f"Skipping flight data request, backing off until {_backoff.get_retry_time_str()}")
-                time.sleep(5)  # Short sleep when backing off
+                stop_event.wait(5)  # Short sleep when backing off
                 continue
-                
-            try:
-                data = fetch_adsb_point(lat, lon, radius)
-                if data is not None:
-                    logger.debug(f"Found {len(data['ac']) if data and 'ac' in data else 0} flights.")
-                    
-                    with lock:
-                        # Clear old flights that haven't been updated recently
-                        # Aircraft without a current position cannot be ranked by distance
-                        positioned = [
-                            flight for flight in data.get('ac', [])
-                            if flight.get('hex') and flight.get('lat') is not None and flight.get('lon') is not None
-                        ]
-                        current_hex_ids = {flight['hex'] for flight in positioned}
-                        monitored_flights[:] = [f for f in monitored_flights if f['hex'] in current_hex_ids]
-                        
-                        # Update or add new flights
-                        for flight in positioned:
-                            hex_id = flight.get('hex')
-                            current_distance = haversine(lat, lon, flight.get('lat'), flight.get('lon'))
-                            
-                            # Update existing flight or add new one
-                            existing_flight = next((f for f in monitored_flights if f['hex'] == hex_id), None)
-                            if existing_flight:
-                                existing_flight['last_distance'] = current_distance
-                            else:
-                                monitored_flights.append({
-                                    'hex': hex_id,
-                                    'last_distance': current_distance,
-                                    'callsign': flight.get('flight', '').strip(),
-                                    'lat': flight.get('lat', ''),
-                                    'lon': flight.get('lon', ''),
-                                    'registration': flight.get('r', ''),
-                                    'description': flight.get('desc', ''),
-                                    'operator': flight.get('ownOp', ''),
-                                    'aircraft_type': flight.get('t', ''),
-                                    'aircraft_year': flight.get('year'),
-                                    'ground_speed': flight.get('gs'),
-                                    'squawk': flight.get('squawk', ''),
-                                    'emergency': flight.get('emergency', ''),
-                                    'altitude': flight.get('alt_baro', ''),
-                                    'heading': flight.get('true_heading', ''),
-                                    'last_update': current_time
-                                })
-                    _backoff.update_backoff_state(True)
-                else:
-                    _backoff.update_backoff_state(False)
-                    logger.error("All configured ADS-B providers failed")
 
-                last_check_time = current_time
-                
-            except Exception as e:
-                _backoff.update_backoff_state(False)
-                logger.error(f"Error gathering flight data: {e}")
-                time.sleep(request_interval)  # Sleep on error
-            
-            # Sleep for the remaining interval time
-            time_to_sleep = max(0, request_interval - (time.time() - current_time))
+            request_interval = current_request_interval()
+            # Ensure minimum interval between checks
+            if last_check_time is not None and (current_time - last_check_time) < request_interval:
+                remaining = request_interval - (current_time - last_check_time)
+                stop_event.wait(min(1, remaining))  # Short sleep to prevent CPU spinning
+                continue
+
+            poll_once(current_time)
+
+            # Recompute interval after updating monitored_flights so newly
+            # detected or departed flights take effect immediately.
+            next_interval = current_request_interval()
+            time_to_sleep = max(0, next_interval - (time.time() - current_time))
             if time_to_sleep > 0:
-                time.sleep(time_to_sleep)
+                stop_event.wait(time_to_sleep)
 
     def get_flights_within_distance():
         with lock:
-            flights_in_range = [f for f in monitored_flights if f['last_distance'] <= distance_threshold]
+            flights_in_range = sorted(
+                (dict(f) for f in monitored_flights if f['last_distance'] <= distance_threshold),
+                key=lambda x: x['last_distance'],
+            )
             if flights_in_range:
-                closest_flight = min(flights_in_range, key=lambda x: x['last_distance'])
+                closest_flight = flights_in_range[0]
                 logger.debug(f"Closest flight: {closest_flight.get('callsign', 'Unknown')} at {closest_flight['last_distance']:.1f}km")
             return flights_in_range
 
-    # Start the data gathering thread
-    gather_thread = threading.Thread(target=gather_data, daemon=True)
-    gather_thread.start()
+    get_flights_within_distance.has_nearby_flights = has_nearby_flights
+    get_flights_within_distance.get_request_interval = current_request_interval
+    get_flights_within_distance.poll_once = poll_once
+    get_flights_within_distance.stop = stop_event.set
 
-    # Return both the getter function and the stop event
+    if start_thread:
+        # Start the data gathering thread
+        gather_thread = threading.Thread(target=gather_data, daemon=True)
+        gather_thread.start()
+
+    # Return the getter function
     return get_flights_within_distance
 
 def enhance_flight_data(flight_data):
@@ -939,12 +1068,23 @@ def update_display_with_flights(epd, flights, set_base_image=False):
             epd.display(buffer)
 
 
-def check_flights(epd, get_flights, flight_check_interval=10):
+def check_flights(
+    epd,
+    get_flights,
+    flight_check_interval=flight_check_interval,
+    active_check_interval=None,
+):
     """Check for flights within the set radius and update the display if any are found."""
     refresh_minimal_time = int(os.getenv('refresh_minimal_time', '30'))
-    fast_mode_interval = int(os.getenv('flight_display_fast_mode_interval', '5'))
-    # Use fast mode interval only if partial updates are supported, otherwise use minimal refresh time
-    display_refresh_interval = fast_mode_interval if hasattr(epd, 'displayPartial') else refresh_minimal_time
+    idle_interval = max(MIN_FLIGHT_CHECK_INTERVAL, int(flight_check_interval))
+    active_interval = max(
+        MIN_FLIGHT_CHECK_INTERVAL,
+        flight_active_check_interval
+        if active_check_interval is None
+        else int(active_check_interval),
+    )
+    # Use active interval when partial updates are supported, otherwise use minimal refresh time
+    display_refresh_interval = active_interval if hasattr(epd, 'displayPartial') else refresh_minimal_time
     last_display_update = 0
     current_flight_data = None
 
@@ -952,6 +1092,7 @@ def check_flights(epd, get_flights, flight_check_interval=10):
         try:
             current_time = time.time()
             flights_within_3km = get_flights()
+            active_flight_found = False
 
             if flights_within_3km:
                 logger.info(f"Flights within the set radius: {len(flights_within_3km)}")
@@ -972,6 +1113,7 @@ def check_flights(epd, get_flights, flight_check_interval=10):
 
                 # Enhance the flight data with additional details
                 if closest_flight:
+                    active_flight_found = True
                     logger.debug(f"Closest flight: {closest_flight}")
                     enhanced_flight = enhance_flight_data(closest_flight)
                     logger.debug(f"Enhanced flight: {enhanced_flight}")
@@ -1002,11 +1144,12 @@ def check_flights(epd, get_flights, flight_check_interval=10):
                             epd.exit_flight_mode()
                         last_display_update = current_time
 
-            # Sleep for the shorter of the two intervals
-            sleep_time = min(flight_check_interval, display_refresh_interval)
+            has_nearby = getattr(get_flights, "has_nearby_flights", None)
+            is_active = active_flight_found or (callable(has_nearby) and has_nearby())
+            sleep_time = active_interval if is_active else idle_interval
             time.sleep(sleep_time)
 
         except Exception as e:
             logger.error(f"Error in flight check loop: {e}", exc_info=True)
             # Sleep on error to prevent rapid error loops
-            time.sleep(flight_check_interval)
+            time.sleep(idle_interval)

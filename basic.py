@@ -22,10 +22,14 @@ import sqlite3
 from contextlib import nullcontext
 from functools import partial
 from flights import (
+    DEFAULT_FLIGHT_ACTIVE_CHECK_INTERVAL,
+    DEFAULT_FLIGHT_CHECK_INTERVAL,
+    MIN_FLIGHT_CHECK_INTERVAL,
     RecentFlightCache,
     check_flights,
     enhance_flight_data,
     gather_flights_within_radius,
+    parse_flight_interval_env,
     update_display_with_flights,
     update_display_with_recent_flights,
 )
@@ -96,7 +100,12 @@ except (ValueError, TypeError):
 
 flights_enabled = True if os.getenv('flights_enabled', 'false').lower() == 'true' else False
 aeroapi_enabled = True if os.getenv('aeroapi_enabled', 'false').lower() == 'true' else False
-flight_check_interval = max(1, int(os.getenv('flight_check_interval', 5)))
+flight_check_interval = parse_flight_interval_env(
+    'flight_check_interval', DEFAULT_FLIGHT_CHECK_INTERVAL
+)
+flight_active_check_interval = parse_flight_interval_env(
+    'flight_active_check_interval', DEFAULT_FLIGHT_ACTIVE_CHECK_INTERVAL
+)
 FLIGHT_MAX_RADIUS = int(os.getenv('flight_max_radius', 3))
 flight_altitude_convert_feet = True if os.getenv('flight_altitude_convert_feet', 'false').lower() == 'true' else False
 
@@ -340,7 +349,12 @@ class DisplayManager:
         self._flight_thread = None
         self._stop_event = threading.Event()
         self.min_refresh_interval = int(os.getenv("refresh_minimal_time", 30))
-        self.flight_check_interval = int(os.getenv("flight_check_interval", 10))
+        self.flight_check_interval = parse_flight_interval_env(
+            "flight_check_interval", flight_check_interval
+        )
+        self.flight_active_check_interval = parse_flight_interval_env(
+            "flight_active_check_interval", flight_active_check_interval
+        )
         self.flights_enabled = os.getenv("flights_enabled", "false").lower() == "true"
         # Default to Brussels coordinates if not set
         self.coordinates_lat = COORDINATES_LAT
@@ -367,6 +381,7 @@ class DisplayManager:
         self.flight_mode_cooldown = 30  # Cooldown period before showing flights again
         self.last_flight_mode_end = None
         self.flight_monitoring_paused = False
+        self._active_flights_present = False
         self._flight_lock = threading.Lock()
         self.iss_enabled = os.getenv("iss_enabled", "true").lower() == "true"
         self.iss_priority = os.getenv("iss_priority", "false").lower() == "true"
@@ -901,12 +916,14 @@ class DisplayManager:
         """Initialize flight monitoring with cooldown control"""
         search_radius = FLIGHT_MAX_RADIUS * 2
         self.flight_getter = gather_flights_within_radius(
-            COORDINATES_LAT, 
-            COORDINATES_LNG, 
-            search_radius, 
-            FLIGHT_MAX_RADIUS, 
-            flight_check_interval=flight_check_interval,
-            aeroapi_enabled=aeroapi_enabled
+            self.coordinates_lat,
+            self.coordinates_lng,
+            search_radius,
+            FLIGHT_MAX_RADIUS,
+            flight_check_interval=self.flight_check_interval,
+            aeroapi_enabled=aeroapi_enabled,
+            active_check_interval=self.flight_active_check_interval,
+            is_cooldown_active=self._is_in_flight_cooldown,
         )
         self._flight_thread = threading.Thread(
             target=self._check_flights,
@@ -984,6 +1001,40 @@ class DisplayManager:
             logger.debug(f"Time since last flight mode: {(current_time - self.last_flight_mode_end).total_seconds():.1f}s, cooldown: {self.flight_mode_cooldown}s")
             return cooldown_passed
 
+    def _is_in_flight_cooldown(self, current_time=None):
+        """Return True while flight mode is in its post-display cooldown."""
+        return not self._can_enter_flight_mode(current_time or datetime.now())
+
+    def _is_flight_polling_active(self, current_time=None):
+        """Return True when nearby or active flights warrant faster polling."""
+        current_time = current_time or datetime.now()
+        if not self._can_enter_flight_mode(current_time):
+            return False
+        has_nearby = getattr(self.flight_getter, "has_nearby_flights", None)
+        if callable(has_nearby) and has_nearby():
+            return True
+        with self._flight_lock:
+            return bool(getattr(self, "_active_flights_present", False))
+
+    def _get_flight_check_interval(self, current_time=None):
+        """Return the active or idle flight check interval (minimum 1s)."""
+        idle_interval = max(
+            MIN_FLIGHT_CHECK_INTERVAL, int(self.flight_check_interval)
+        )
+        if self._is_flight_polling_active(current_time):
+            active_interval = max(
+                MIN_FLIGHT_CHECK_INTERVAL,
+                int(
+                    getattr(
+                        self,
+                        "flight_active_check_interval",
+                        DEFAULT_FLIGHT_ACTIVE_CHECK_INTERVAL,
+                    )
+                ),
+            )
+            return active_interval
+        return idle_interval
+
     def _record_flight_observation(self, flight, observed_at):
         """Update flight histories without allowing statistics to block live views."""
         self.recent_flights.record(flight, observed_at=observed_at)
@@ -993,84 +1044,127 @@ class DisplayManager:
             except Exception as exc:
                 logger.warning("Could not record flight statistics: %s", exc)
 
+    def _check_flights_once(self, current_time=None):
+        """Run one flight check iteration and return the next sleep interval."""
+        current_time = current_time or datetime.now()
+
+        # First, check if we're in cooldown
+        if not self._can_enter_flight_mode(current_time):
+            with self._flight_lock:
+                self._active_flights_present = False
+                remaining_cooldown = (
+                    self.flight_mode_cooldown
+                    - (current_time - self.last_flight_mode_end).total_seconds()
+                    if self.last_flight_mode_end is not None
+                    else 0
+                )
+            logger.debug("In flight cooldown period, skipping flight processing entirely")
+            return max(
+                MIN_FLIGHT_CHECK_INTERVAL,
+                min(
+                    DISPLAY_REFRESH_MINIMAL_TIME,
+                    math.ceil(max(0, remaining_cooldown)),
+                ),
+            )
+
+        check_interval = self._get_flight_check_interval(current_time)
+        elapsed = (
+            (current_time - self.last_flight_update).total_seconds()
+            if self.last_flight_update is not None
+            else check_interval
+        )
+
+        # Only check flights if enough time has passed since last check
+        if elapsed >= check_interval:
+            if self.flight_getter:
+                flights_within_3km = self.flight_getter()
+                closest_flight = None
+                if flights_within_3km:
+                    logger.info(f"Flights within the set radius: {len(flights_within_3km)}")
+
+                    closest_flight = flights_within_3km[0]
+                    # If the closest flight is on the ground, don't show it and get the next one
+                    if closest_flight.get('altitude') == "ground":
+                        logger.debug("Closest flight is on the ground. Looking for next airborne flight.")
+                        found_airborne = False
+                        for flight in flights_within_3km[1:]:
+                            if flight.get('altitude') != "ground":
+                                closest_flight = flight
+                                found_airborne = True
+                                break
+                        if not found_airborne:
+                            logger.debug("No airborne flights found in the list.")
+                            closest_flight = None
+
+                with self._flight_lock:
+                    self._active_flights_present = closest_flight is not None
+
+                # Enhance the flight data with additional details
+                if closest_flight:
+                    logger.debug(f"Closest flight: {closest_flight}")
+                    enhanced_flight = enhance_flight_data(closest_flight)
+                    logger.debug(f"Enhanced flight: {enhanced_flight}")
+                    self._record_flight_observation(
+                        enhanced_flight, current_time
+                    )
+
+                    with self._display_lock:
+                        with self._flight_lock:
+                            entering_flight_mode = not self.in_flight_mode
+                            if entering_flight_mode:
+                                logger.debug("Entering flight mode")
+                                self.in_flight_mode = True
+                                self.flight_mode_start = current_time
+                                self.screen_arbiter.claim(
+                                    self.FLIGHT_SCREEN_OWNER,
+                                    self.flight_screen_priority,
+                                    self.flight_mode_duration,
+                                )
+                                logger.debug(f"Flight mode start time: {self.flight_mode_start}")
+                            else:
+                                logger.debug("Updating flight display while in flight mode")
+                            if self.screen_arbiter.can_render(
+                                self.FLIGHT_SCREEN_OWNER
+                            ):
+                                supports_partial = hasattr(self.epd, "displayPartial")
+                                display_elapsed = (
+                                    (current_time - self.last_display_update).total_seconds()
+                                    if self.last_display_update is not None
+                                    else self.min_refresh_interval
+                                )
+                                if (
+                                    entering_flight_mode
+                                    or supports_partial
+                                    or display_elapsed >= self.min_refresh_interval
+                                ):
+                                    update_display_with_flights(
+                                        self.epd, [enhanced_flight]
+                                    )
+                                    self.current_display_mode = (
+                                        self.FLIGHT_SCREEN_OWNER
+                                    )
+                                    self.last_display_update = current_time
+                else:
+                    logger.debug("No flights found within the radius")
+                self.last_flight_update = current_time
+            return self._get_flight_check_interval(current_time)
+
+        return max(
+            MIN_FLIGHT_CHECK_INTERVAL,
+            min(check_interval, math.ceil(check_interval - elapsed)),
+        )
+
     def _check_flights(self):
         """Monitor flights and display when relevant"""
         while not self._stop_event.is_set():
             try:
-                current_time = datetime.now()
-
-                # First, check if we're in cooldown
-                if not self._can_enter_flight_mode(current_time):
-                    logger.debug("In flight cooldown period, skipping flight processing entirely")
-                    # Sleep for a longer period during cooldown
-                    time.sleep(DISPLAY_REFRESH_MINIMAL_TIME)
-                    continue
-
-                # Only check flights if enough time has passed since last check
-                if (current_time - self.last_flight_update).total_seconds() >= self.flight_check_interval:
-                    if self.flight_getter:
-                        flights_within_3km = self.flight_getter()
-                        if flights_within_3km:
-                            logger.info(f"Flights within the set radius: {len(flights_within_3km)}")
-
-                            closest_flight = flights_within_3km[0]
-                            # If the closest flight is on the ground, don't show it and get the next one
-                            if closest_flight.get('altitude') == "ground":
-                                logger.debug("Closest flight is on the ground. Looking for next airborne flight.")
-                                found_airborne = False
-                                for flight in flights_within_3km[1:]:
-                                    if flight.get('altitude') != "ground":
-                                        closest_flight = flight
-                                        found_airborne = True
-                                        break
-                                if not found_airborne:
-                                    logger.debug("No airborne flights found in the list.")
-                                    closest_flight = None
-
-                            # Enhance the flight data with additional details
-                            if closest_flight:
-                                logger.debug(f"Closest flight: {closest_flight}")
-                                enhanced_flight = enhance_flight_data(closest_flight)
-                                logger.debug(f"Enhanced flight: {enhanced_flight}")
-                                self._record_flight_observation(
-                                    enhanced_flight, current_time
-                                )
-                                
-                                with self._display_lock:
-                                    with self._flight_lock:
-                                        if not self.in_flight_mode:
-                                            logger.debug("Entering flight mode")
-                                            self.in_flight_mode = True
-                                            self.flight_mode_start = current_time
-                                            self.screen_arbiter.claim(
-                                                self.FLIGHT_SCREEN_OWNER,
-                                                self.flight_screen_priority,
-                                                self.flight_mode_duration,
-                                            )
-                                            logger.debug(f"Flight mode start time: {self.flight_mode_start}")
-                                        else:
-                                            logger.debug("Updating flight display while in flight mode")
-                                        if self.screen_arbiter.can_render(
-                                            self.FLIGHT_SCREEN_OWNER
-                                        ):
-                                            update_display_with_flights(
-                                                self.epd, [enhanced_flight]
-                                            )
-                                            self.current_display_mode = (
-                                                self.FLIGHT_SCREEN_OWNER
-                                            )
-                                            self.last_display_update = datetime.now()
-                                    self.last_flight_update = current_time
-                        else:
-                            logger.debug("No flights found within the radius")
-
-                # Sleep for the flight check interval
-                time.sleep(self.flight_check_interval)
+                sleep_interval = self._check_flights_once()
+                self._stop_event.wait(sleep_interval)
 
             except Exception as e:
                 logger.error(f"Error in flight check loop: {e}")
                 logger.debug(traceback.format_exc())
-                time.sleep(self.flight_check_interval)
+                self._stop_event.wait(self._get_flight_check_interval())
 
     def _refresh_transit_after_takeover(self):
         """Fetch bus data that aged while another screen owned the display"""
@@ -1258,6 +1352,7 @@ class DisplayManager:
                             self.in_flight_mode = False
                             self.last_flight_mode_end = current_time
                             self.flight_mode_start = None
+                            self._active_flights_present = False
                             last_flight_log = 0
                             self.screen_arbiter.release(self.FLIGHT_SCREEN_OWNER)
                             logger.info(f"Starting flight cooldown period of {self.flight_mode_cooldown} seconds")
@@ -1468,6 +1563,8 @@ class DisplayManager:
     def cleanup(self):
         logger.info("Starting display manager cleanup...")
         self._stop_event.set()
+        if self.flight_getter and callable(getattr(self.flight_getter, "stop", None)):
+            self.flight_getter.stop()
         
         if self.iss_tracker:
             self.iss_tracker.stop()
@@ -1489,9 +1586,11 @@ class DisplayManager:
     def exit_flight_mode(self):
         """Handle exiting flight mode and trigger a display update."""
         logger.info("Exiting flight mode")
-        self.in_flight_mode = False
-        self.flight_mode_start = None
-        self.last_flight_mode_end = datetime.now()
+        with self._flight_lock:
+            self.in_flight_mode = False
+            self.flight_mode_start = None
+            self.last_flight_mode_end = datetime.now()
+            self._active_flights_present = False
         self.screen_arbiter.release(self.FLIGHT_SCREEN_OWNER)
 
 def main():

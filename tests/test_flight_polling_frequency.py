@@ -496,3 +496,54 @@ def test_config_manager_reads_flight_active_check_interval_from_env_example(
     assert variables["flight_active_check_interval"]["value"] == "1"
     assert variables["flight_active_check_interval"]["example"] == "2"
     assert "minimum 1" in variables["flight_active_check_interval"]["explanation"]
+
+
+def test_active_ticks_enrich_same_flight_once_while_updating_telemetry(monkeypatch):
+    enrich_calls = []
+
+    def fake_enhance(flight):
+        enrich_calls.append(flight["callsign"].strip())
+        updated = dict(flight)
+        updated["origin"] = {"code_iata": "BRU"}
+        updated["destination"] = {"code_iata": "FCO"}
+        updated["operator_name"] = "Brussels Airlines"
+        return updated
+
+    monkeypatch.setattr(basic, "enhance_flight_data", fake_enhance)
+    rendered = []
+    monkeypatch.setattr(
+        basic,
+        "update_display_with_flights",
+        lambda epd, flights_list: rendered.append(dict(flights_list[0])),
+    )
+
+    manager = _make_flight_manager(
+        flight_check_interval=10,
+        flight_active_check_interval=2,
+    )
+    current_flights = [
+        {"hex": "a1", "callsign": "BEL1", "altitude": 3000, "last_distance": 2.4}
+    ]
+    manager.flight_getter = lambda: [dict(f) for f in current_flights]
+
+    t0 = datetime(2026, 12, 30, 10, 0, 0)
+    assert manager._check_flights_once(t0) == 2
+
+    # Second tick 2s later updates telemetry without re-calling enhance_flight_data.
+    current_flights[0] = {
+        "hex": "a1",
+        "callsign": "BEL1",
+        "altitude": 2500,
+        "last_distance": 1.6,
+    }
+    assert manager._check_flights_once(t0 + timedelta(seconds=2)) == 2
+    assert enrich_calls == ["BEL1"]
+    assert len(rendered) == 2
+    assert rendered[1]["altitude"] == 2500
+    assert rendered[1]["last_distance"] == 1.6
+    assert rendered[1]["origin"] == {"code_iata": "BRU"}
+    assert rendered[1]["destination"] == {"code_iata": "FCO"}
+
+    # After encounter TTL expires, the flight is enriched fresh again.
+    assert manager._check_flights_once(t0 + timedelta(seconds=605)) == 2
+    assert enrich_calls == ["BEL1", "BEL1"]

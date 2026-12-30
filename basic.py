@@ -382,6 +382,8 @@ class DisplayManager:
         self.last_flight_mode_end = None
         self.flight_monitoring_paused = False
         self._active_flights_present = False
+        self._flight_enrichment_cache = {}
+        self._flight_enrichment_ttl = 600
         self._flight_lock = threading.Lock()
         self.iss_enabled = os.getenv("iss_enabled", "true").lower() == "true"
         self.iss_priority = os.getenv("iss_priority", "false").lower() == "true"
@@ -1044,6 +1046,44 @@ class DisplayManager:
             except Exception as exc:
                 logger.warning("Could not record flight statistics: %s", exc)
 
+    def _enhance_flight_for_encounter(self, flight, current_time):
+        """Enrich a flight once per encounter so faster polling does not re-hit AeroAPI."""
+        hex_code = str(flight.get("hex") or "").strip().lower()
+        callsign = str(flight.get("callsign") or "").strip().upper()
+        if not hex_code and not callsign:
+            return enhance_flight_data(dict(flight))
+
+        key = (hex_code, callsign)
+        cache = getattr(self, "_flight_enrichment_cache", None)
+        if cache is None:
+            cache = {}
+            self._flight_enrichment_cache = cache
+        ttl = getattr(self, "_flight_enrichment_ttl", 600)
+
+        expired = [
+            k
+            for k, (cached_at, _) in cache.items()
+            if (current_time - cached_at).total_seconds() >= ttl
+        ]
+        for k in expired:
+            cache.pop(k, None)
+
+        cached = cache.get(key)
+        if cached is not None:
+            merged = dict(flight)
+            merged.update(cached[1])
+            return merged
+
+        original = dict(flight)
+        enhanced = enhance_flight_data(dict(flight))
+        enrichment = {
+            k: v
+            for k, v in enhanced.items()
+            if k not in original or original[k] != v
+        }
+        cache[key] = (current_time, enrichment)
+        return enhanced
+
     def _check_flights_once(self, current_time=None):
         """Run one flight check iteration and return the next sleep interval."""
         current_time = current_time or datetime.now()
@@ -1102,7 +1142,9 @@ class DisplayManager:
                 # Enhance the flight data with additional details
                 if closest_flight:
                     logger.debug(f"Closest flight: {closest_flight}")
-                    enhanced_flight = enhance_flight_data(closest_flight)
+                    enhanced_flight = self._enhance_flight_for_encounter(
+                        closest_flight, current_time
+                    )
                     logger.debug(f"Enhanced flight: {enhanced_flight}")
                     self._record_flight_observation(
                         enhanced_flight, current_time
@@ -1111,39 +1153,52 @@ class DisplayManager:
                     with self._display_lock:
                         with self._flight_lock:
                             entering_flight_mode = not self.in_flight_mode
-                            if entering_flight_mode:
-                                logger.debug("Entering flight mode")
-                                self.in_flight_mode = True
-                                self.flight_mode_start = current_time
-                                self.screen_arbiter.claim(
-                                    self.FLIGHT_SCREEN_OWNER,
-                                    self.flight_screen_priority,
-                                    self.flight_mode_duration,
+                            in_cooldown = (
+                                self.last_flight_mode_end is not None
+                                and (
+                                    current_time - self.last_flight_mode_end
+                                ).total_seconds()
+                                < self.flight_mode_cooldown
+                            )
+                            if entering_flight_mode and in_cooldown:
+                                self._active_flights_present = False
+                                logger.debug(
+                                    "Flight mode cooldown started before render; skipping re-entry"
                                 )
-                                logger.debug(f"Flight mode start time: {self.flight_mode_start}")
                             else:
-                                logger.debug("Updating flight display while in flight mode")
-                            if self.screen_arbiter.can_render(
-                                self.FLIGHT_SCREEN_OWNER
-                            ):
-                                supports_partial = hasattr(self.epd, "displayPartial")
-                                display_elapsed = (
-                                    (current_time - self.last_display_update).total_seconds()
-                                    if self.last_display_update is not None
-                                    else self.min_refresh_interval
-                                )
-                                if (
-                                    entering_flight_mode
-                                    or supports_partial
-                                    or display_elapsed >= self.min_refresh_interval
+                                if entering_flight_mode:
+                                    logger.debug("Entering flight mode")
+                                    self.in_flight_mode = True
+                                    self.flight_mode_start = current_time
+                                    self.screen_arbiter.claim(
+                                        self.FLIGHT_SCREEN_OWNER,
+                                        self.flight_screen_priority,
+                                        self.flight_mode_duration,
+                                    )
+                                    logger.debug(f"Flight mode start time: {self.flight_mode_start}")
+                                else:
+                                    logger.debug("Updating flight display while in flight mode")
+                                if self.screen_arbiter.can_render(
+                                    self.FLIGHT_SCREEN_OWNER
                                 ):
-                                    update_display_with_flights(
-                                        self.epd, [enhanced_flight]
+                                    supports_partial = hasattr(self.epd, "displayPartial")
+                                    display_elapsed = (
+                                        (current_time - self.last_display_update).total_seconds()
+                                        if self.last_display_update is not None
+                                        else self.min_refresh_interval
                                     )
-                                    self.current_display_mode = (
-                                        self.FLIGHT_SCREEN_OWNER
-                                    )
-                                    self.last_display_update = current_time
+                                    if (
+                                        entering_flight_mode
+                                        or supports_partial
+                                        or display_elapsed >= self.min_refresh_interval
+                                    ):
+                                        update_display_with_flights(
+                                            self.epd, [enhanced_flight]
+                                        )
+                                        self.current_display_mode = (
+                                            self.FLIGHT_SCREEN_OWNER
+                                        )
+                                        self.last_display_update = current_time
                 else:
                     logger.debug("No flights found within the radius")
                 self.last_flight_update = current_time

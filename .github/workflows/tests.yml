@@ -53,7 +53,7 @@ jobs:
               for name in ("weather/icons/satellite.svg", "weather/icons/LICENSE.txt"):
                   assert archive.read(name) == Path(name).read_bytes(), name
           PY
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.python == '3.12'
         with:
           node-version: '24'
